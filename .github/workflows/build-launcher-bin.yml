@@ -1,0 +1,47 @@
+name: Build INTERmesh Launcher .bin (T-Deck Plus)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.11'
+
+      - name: Cache PlatformIO
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.cache/pip
+            ~/.platformio
+            .pio
+          key: ${{ runner.os }}-pio-${{ hashFiles('platformio.ini') }}
+
+      - name: Install PlatformIO
+        run: |
+          python -m pip install --upgrade pip
+          pip install --upgrade platformio
+
+      - name: Build firmware (tdeck-plus)
+        run: pio run -e tdeck-plus
+
+      - name: Verify Launcher .bin
+        run: |
+          ls -lh dist/INTERmesh-TDeckPlus-Launcher.bin
+          python3 -c "d=open('dist/INTERmesh-TDeckPlus-Launcher.bin','rb').read(1); print('Magic:', d.hex(), 'VALID' if d==b'\xe9' else 'CHECK IMAGE')"
+
+      - name: Upload Launcher .bin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: INTERmesh-TDeckPlus-Launcher
+          path: dist/INTERmesh-TDeckPlus-Launcher.bin
+          if-no-files-found: error
