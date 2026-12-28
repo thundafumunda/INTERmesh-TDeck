@@ -22,7 +22,8 @@ def export_launcher_bin(source, target, env):
     print(f"[INTERmesh] bmorcelli/Launcher App Binary Ready!")
     print(f"  File : {out_bin}")
     print(f"  Size : {size:,} bytes ({size / (1024 * 1024):.2f} MB)")
-    print(f"  Magic: 0x{magic.hex().upper()} ({'VALID ESP32-S3 App Image' if magic == b'\\xe9' else 'CHECK IMAGE!'})")
+    valid = magic == bytes([0xE9])
+    print(f"  Magic: 0x{magic.hex().upper()} ({'VALID ESP32-S3 App Image' if valid else 'CHECK IMAGE!'})")
     print("  Flash: Upload via Launcher WUI (IP login) or copy to SD card -> Install")
     print("=" * 72)
 
