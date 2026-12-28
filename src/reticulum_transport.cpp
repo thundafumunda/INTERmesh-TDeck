@@ -146,23 +146,68 @@ void ReticulumTransport::reconfigure(const AppConfig& cfg) {
 }
 
 void ReticulumTransport::initWiFi() {
-    WiFi.setSleep(false);
     if (_cfg.wifiSsid.isEmpty()) {
         startSetupPortal();
         return;
     }
-
     stopSetupPortal();
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
     WiFi.mode(WIFI_STA);
+    WiFi.setSleep(true);
+    WiFi.setTxPower(WIFI_POWER_11dBm);
     WiFi.setHostname(_cfg.nodeName.c_str());
+    WiFi.disconnect(false, false);
+    delay(100);
     WiFi.begin(_cfg.wifiSsid.c_str(), _cfg.wifiPass.c_str());
     lastWifiAttemptMs = millis();
+    _stats.tcpServerListening = false;
+}
 
-    if (_cfg.localTcpServer) {
-        tcpServer.begin(_cfg.tcpPort);
-        tcpServer.setNoDelay(true);
-        _stats.tcpServerListening = true;
+void ReticulumTransport::connectWifi(const String& ssid, const String& pass) {
+    _cfg.wifiSsid = ssid;
+    _cfg.wifiPass = pass;
+    configSave(_cfg);
+    initWiFi();
+    _uiDirty = true;
+}
+
+void ReticulumTransport::startWifiScan() {
+    if (_wifiScanning) return;
+    stopSetupPortal();
+    WiFi.persistent(false);
+    WiFi.setAutoReconnect(false);
+    WiFi.mode(WIFI_STA);
+    WiFi.disconnect(false, false);
+    delay(50);
+    _wifiNetworks.clear();
+    _wifiScanning = true;
+    WiFi.scanNetworks(true, false);
+    _uiDirty = true;
+}
+
+bool ReticulumTransport::wifiScanReady() {
+    if (!_wifiScanning) return false;
+    int n = WiFi.scanComplete();
+    if (n == WIFI_SCAN_RUNNING) return false;
+    _wifiScanning = false;
+    _wifiNetworks.clear();
+    if (n > 0) {
+        for (int i = 0; i < n && (int)_wifiNetworks.size() < 20; i++) {
+            String ssid = WiFi.SSID(i);
+            if (ssid.isEmpty()) continue;
+            bool dup = false;
+            for (auto& w : _wifiNetworks) if (w.ssid == ssid) { dup = true; if (WiFi.RSSI(i) > w.rssi) w.rssi = WiFi.RSSI(i); break; }
+            if (!dup) { WifiNetwork w; w.ssid = ssid; w.rssi = WiFi.RSSI(i); w.secured = WiFi.encryptionType(i) != WIFI_AUTH_OPEN; _wifiNetworks.push_back(w); }
+        }
+        // strongest first (simple bubble sort, max 20)
+        for (size_t i = 0; i < _wifiNetworks.size(); i++)
+            for (size_t j = i + 1; j < _wifiNetworks.size(); j++)
+                if (_wifiNetworks[j].rssi > _wifiNetworks[i].rssi) std::swap(_wifiNetworks[i], _wifiNetworks[j]);
     }
+    WiFi.scanDelete();
+    _uiDirty = true;
+    return true;
 }
 
 void ReticulumTransport::startSetupPortal() {
@@ -455,7 +500,10 @@ bool ReticulumTransport::sendMessage(const String& peerHash, const String& text)
 }
 
 void ReticulumTransport::loop() {
-    if (_stats.setupPortalActive) {
+    wifiScanReady();
+    if (_wifiScanning) {
+        // let the scan finish without reconnect attempts fighting it
+    } else if (_stats.setupPortalActive) {
         setupWeb.handleClient();
     } else {
         bool up = (WiFi.status() == WL_CONNECTED);
@@ -466,11 +514,16 @@ void ReticulumTransport::loop() {
         }
         if (up) {
             _stats.wifiRssi = WiFi.RSSI();
+            if (_cfg.localTcpServer && !_stats.tcpServerListening) {
+                tcpServer.begin(_cfg.tcpPort);
+                tcpServer.setNoDelay(true);
+                _stats.tcpServerListening = true;
+            }
             pollTcpClient();
             pollTcpServer();
-        } else if (!_cfg.wifiSsid.isEmpty() && millis() - lastWifiAttemptMs > 12000) {
+        } else if (!_cfg.wifiSsid.isEmpty() && millis() - lastWifiAttemptMs > 30000) {
             lastWifiAttemptMs = millis();
-            WiFi.reconnect();
+            WiFi.begin(_cfg.wifiSsid.c_str(), _cfg.wifiPass.c_str());
         }
     }
 

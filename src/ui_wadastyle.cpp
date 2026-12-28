@@ -74,6 +74,8 @@ static lv_obj_t* taPass = nullptr;
 static lv_obj_t* taHost = nullptr;
 static lv_obj_t* taPort = nullptr;
 static lv_obj_t* lblToast = nullptr;
+static lv_obj_t* wifiList = nullptr;
+static lv_obj_t* lblWifiScan = nullptr;
 static uint32_t  toastUntilMs = 0;
 
 // ---- Display Flush Callback (LV_COLOR_16_SWAP=1 -> swap565_t) ----
@@ -230,6 +232,60 @@ static void onReloadFsBtn(lv_event_t* e) {
 static void onPortalBtn(lv_event_t* e) {
     transport.startSetupPortal();
     uiToast("Wi-Fi 'INTERmesh-Setup' -> 192.168.4.1");
+}
+
+static void refreshWifiList() {
+    if (!wifiList) return;
+    lv_obj_clean(wifiList);
+    const auto& nets = transport.wifiNetworks();
+    if (nets.empty()) {
+        lv_obj_t* l = lv_label_create(wifiList);
+        lv_label_set_text(l, transport.wifiScanning() ? "Scanning..." : "No networks yet. Tap Scan.");
+        lv_obj_set_style_text_color(l, COL_MUTED, 0);
+        return;
+    }
+    for (size_t i = 0; i < nets.size(); i++) {
+        lv_obj_t* btn = lv_btn_create(wifiList);
+        lv_obj_set_width(btn, lv_pct(100));
+        lv_obj_set_height(btn, 26);
+        lv_obj_set_style_bg_color(btn, COL_BG, 0);
+        lv_obj_set_style_border_color(btn, COL_BORDER, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_radius(btn, 6, 0);
+        lv_obj_set_style_pad_all(btn, 4, 0);
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+            const auto& n = transport.wifiNetworks();
+            if (idx < n.size()) {
+                lv_textarea_set_text(taSsid, n[idx].ssid.c_str());
+                lv_textarea_set_text(taPass, "");
+                lv_group_focus_obj(taPass);
+                uiToast("Enter Wi-Fi password, then Connect");
+            }
+        }, LV_EVENT_CLICKED, (void*)(uintptr_t)i);
+        lv_group_add_obj(navGroup, btn);
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text_fmt(lbl, "%s  %ld dBm%s", nets[i].ssid.c_str(), (long)nets[i].rssi, nets[i].secured ? "  [locked]" : "  [open]");
+        lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 2, 0);
+    }
+}
+
+static void onScanWifiBtn(lv_event_t* e) {
+    transport.startWifiScan();
+    if (lblWifiScan) lv_label_set_text(lblWifiScan, "Scanning for Wi-Fi networks...");
+    refreshWifiList();
+}
+
+static void onConnectWifiBtn(lv_event_t* e) {
+    String ssid = lv_textarea_get_text(taSsid);
+    String pass = lv_textarea_get_text(taPass);
+    if (ssid.isEmpty()) { uiToast("Pick a network first"); return; }
+    gCfg->wifiSsid = ssid;
+    gCfg->wifiPass = pass;
+    transport.connectWifi(ssid, pass);
+    uiToast("Connecting to Wi-Fi...");
 }
 
 static void onLauncherRebootBtn(lv_event_t* e) {
@@ -576,10 +632,45 @@ void uiInit(AppConfig* cfg) {
     lv_obj_set_style_text_color(lPor, COL_BG, 0);
     lv_obj_center(lPor);
 
+    lv_obj_t* cWifi = makeCard(tSetup);
+    lblWifiScan = lv_label_create(cWifi);
+    lv_label_set_text(lblWifiScan, "Wi-Fi Networks");
+    lv_obj_set_style_text_color(lblWifiScan, COL_ACCENT, 0);
+    lv_obj_t* btnScan = lv_btn_create(cWifi);
+    lv_obj_set_width(btnScan, lv_pct(100));
+    lv_obj_set_height(btnScan, 28);
+    lv_obj_set_style_bg_color(btnScan, COL_ACCENT, 0);
+    lv_obj_set_style_radius(btnScan, 8, 0);
+    lv_obj_add_event_cb(btnScan, onScanWifiBtn, LV_EVENT_CLICKED, nullptr);
+    lv_group_add_obj(navGroup, btnScan);
+    lv_obj_t* lScan = lv_label_create(btnScan);
+    lv_label_set_text(lScan, "Scan for Wi-Fi Networks");
+    lv_obj_set_style_text_color(lScan, COL_BG, 0);
+    lv_obj_center(lScan);
+    wifiList = lv_obj_create(cWifi);
+    lv_obj_set_width(wifiList, lv_pct(100));
+    lv_obj_set_height(wifiList, 110);
+    lv_obj_set_style_bg_opa(wifiList, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(wifiList, 0, 0);
+    lv_obj_set_style_pad_all(wifiList, 0, 0);
+    lv_obj_set_flex_flow(wifiList, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(wifiList, 4, 0);
+
     lv_obj_t* cForm = makeCard(tSetup);
     taName = addInputRow(cForm, "Display Name", gCfg->nodeName.c_str());
     taSsid = addInputRow(cForm, "Wi-Fi SSID", gCfg->wifiSsid.c_str());
     taPass = addInputRow(cForm, "Wi-Fi Password", gCfg->wifiPass.c_str(), true);
+    lv_obj_t* btnConn = lv_btn_create(cForm);
+    lv_obj_set_width(btnConn, lv_pct(100));
+    lv_obj_set_height(btnConn, 28);
+    lv_obj_set_style_bg_color(btnConn, COL_OK, 0);
+    lv_obj_set_style_radius(btnConn, 8, 0);
+    lv_obj_add_event_cb(btnConn, onConnectWifiBtn, LV_EVENT_CLICKED, nullptr);
+    lv_group_add_obj(navGroup, btnConn);
+    lv_obj_t* lConn = lv_label_create(btnConn);
+    lv_label_set_text(lConn, "Connect to Wi-Fi");
+    lv_obj_set_style_text_color(lConn, COL_BG, 0);
+    lv_obj_center(lConn);
     taHost = addInputRow(cForm, "Ratspeak / Reticulum TCP Host", gCfg->tcpHost.c_str());
     char portStr[8];
     snprintf(portStr, sizeof(portStr), "%u", gCfg->tcpPort);
@@ -665,6 +756,9 @@ void uiTick(const GpsStatus& gps, float batVolts, int batPct) {
     if (dirty) {
         refreshChats();
         refreshPeers();
+        refreshWifiList();
+        if (lblWifiScan && !transport.wifiScanning())
+            lv_label_set_text(lblWifiScan, "Wi-Fi Networks (tap one)");
     }
 
     if (dirty || millis() - lastBarMs > 1000) {
