@@ -1,0 +1,500 @@
+#include "reticulum_transport.h"
+#include "ratspeak_ffi.h"
+#include "fs_storage.h"
+#include <WiFi.h>
+#include <WebServer.h>
+#include <NimBLEDevice.h>
+#include <esp_mac.h>
+
+ReticulumTransport transport;
+
+// Reticulum HDLC Framing Constants
+static constexpr uint8_t HDLC_FLAG     = 0x7E;
+static constexpr uint8_t HDLC_ESC      = 0x7D;
+static constexpr uint8_t HDLC_ESC_MASK = 0x20;
+static constexpr size_t  MAX_RNS_MTU   = 600;
+
+static WiFiClient tcpClient;
+static WiFiServer tcpServer(4242);
+static WiFiClient tcpServerPeer;
+static WebServer  setupWeb(80);
+
+static NimBLEServer*         bleServer = nullptr;
+static NimBLECharacteristic* bleTxChar = nullptr;
+
+static uint8_t hdlcBufClient[MAX_RNS_MTU];
+static size_t  hdlcLenClient = 0;
+static bool    hdlcEscClient = false;
+
+static uint8_t hdlcBufServer[MAX_RNS_MTU];
+static size_t  hdlcLenServer = 0;
+static bool    hdlcEscServer = false;
+
+static uint32_t lastTcpReconnectMs = 0;
+static uint32_t lastWifiAttemptMs  = 0;
+
+class BleServerCb : public NimBLEServerCallbacks {
+    void onConnect(NimBLEServer* srv) override {
+        NimBLEDevice::startAdvertising();
+    }
+    void onDisconnect(NimBLEServer* srv) override {
+        NimBLEDevice::startAdvertising();
+    }
+};
+
+class BleRxCb : public NimBLECharacteristicCallbacks {
+    void onWrite(NimBLECharacteristic* chr) override {
+        std::string val = chr->getValue();
+        if (!val.empty()) {
+            transport.handleIncomingRawPacket(
+                reinterpret_cast<const uint8_t*>(val.data()), val.size(), "BLE");
+        }
+    }
+};
+
+static BleServerCb gBleServerCb;
+static BleRxCb     gBleRxCb;
+
+// ---- Beginner-Friendly Phone Setup Portal (192.168.4.1) ----
+static const char SETUP_HTML[] PROGMEM = R"HTML(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>INTERmesh TCP Setup</title>
+<style>
+body{font-family:system-ui,sans-serif;background:#1a162c;color:#eef2ff;padding:20px;max-width:420px;margin:auto}
+h2{color:#4ff6fb;margin-bottom:6px}p{color:#9aa0c4;font-size:14px}
+label{display:block;margin-top:12px;font-size:13px;color:#b8c2e0}
+input{width:100%;padding:10px;margin-top:4px;border-radius:8px;border:1px solid #38315a;background:#241f3d;color:#fff;box-sizing:border-box}
+button{width:100%;margin-top:18px;padding:12px;border:none;border-radius:8px;background:#4ff6fb;color:#1a162c;font-weight:700;font-size:15px}
+</style></head><body>
+<h2>INTERmesh TCP Setup</h2>
+<p>Connect your T-Deck Plus to Wi-Fi and your Ratspeak / Reticulum TCP hub (No LoRa).</p>
+<form method="POST" action="/save">
+<label>Display Name</label><input name="name" placeholder="INTERmesh-User">
+<label>Wi-Fi Network (SSID)</label><input name="ssid" required>
+<label>Wi-Fi Password</label><input name="pass" type="password">
+<label>Reticulum / Ratspeak TCP Host</label><input name="host" value="rns.ratspeak.org">
+<label>TCP Port</label><input name="port" type="number" value="4242">
+<button type="submit">Save &amp; Connect</button>
+</form></body></html>
+)HTML";
+
+void ReticulumTransport::initLocalIdentity() {
+    uint8_t mac[6];
+    esp_read_mac(mac, ESP_MAC_WIFI_STA);
+    char hex[33];
+    snprintf(hex, sizeof(hex),
+             "%02x%02x%02x%02x%02x%02x696e7465726d%02x%02x%02x%02x",
+             mac[0], mac[1], mac[2], mac[3], mac[4], mac[5],
+             mac[5] ^ 0xA5, mac[4] ^ 0x5A, mac[3] ^ 0x3C, mac[2] ^ 0xC3);
+    _stats.localAddressHex = String(hex);
+}
+
+void ReticulumTransport::begin(const AppConfig& cfg) {
+    _cfg = cfg;
+    initLocalIdentity();
+
+    ChatMessage welcome;
+    welcome.peerHash    = "system";
+    welcome.senderLabel = "INTERmesh";
+    welcome.body        = "TCP-Only Reticulum active (No LoRa). Edit Wi-Fi in Setup or /INTERmesh/config.json.";
+    welcome.outgoing    = false;
+    welcome.delivered   = true;
+    welcome.timestampMs = millis();
+    _messages.push_back(welcome);
+
+    initWiFi();
+    if (_cfg.blePeerEnabled) {
+        initBLE();
+    }
+
+#ifdef USE_RATSPEAK_LITE_FFI
+    rs_lite_init(
+        _cfg.nodeName.c_str(),
+        nullptr,
+        [](const uint8_t* frame, size_t len, void* ctx) {
+            auto* self = static_cast<ReticulumTransport*>(ctx);
+            self->sendHdlcFrameOverTcp(frame, len);
+            self->sendFrameOverBle(frame, len);
+        },
+        [](const char* sender_hex, const char* sender_name, const char* body, uint32_t ts, void* ctx) {
+            auto* self = static_cast<ReticulumTransport*>(ctx);
+            ChatMessage m;
+            m.peerHash    = sender_hex ? sender_hex : "";
+            m.senderLabel = sender_name ? sender_name : "Peer";
+            m.body        = body ? body : "";
+            m.outgoing    = false;
+            m.delivered   = true;
+            m.timestampMs = ts;
+            self->_messages.push_back(m);
+            fsAppendChatLog(m.senderLabel, m.peerHash, m.body, false);
+            self->_incomingAlert = true;
+            self->_uiDirty = true;
+        },
+        this
+    );
+#endif
+}
+
+void ReticulumTransport::reconfigure(const AppConfig& cfg) {
+    _cfg = cfg;
+    if (tcpClient.connected()) tcpClient.stop();
+    _stats.tcpClientUp = false;
+
+    initWiFi();
+    setBleEnabled(_cfg.blePeerEnabled);
+    _uiDirty = true;
+}
+
+void ReticulumTransport::initWiFi() {
+    WiFi.setSleep(false);
+    if (_cfg.wifiSsid.isEmpty()) {
+        startSetupPortal();
+        return;
+    }
+
+    stopSetupPortal();
+    WiFi.mode(WIFI_STA);
+    WiFi.setHostname(_cfg.nodeName.c_str());
+    WiFi.begin(_cfg.wifiSsid.c_str(), _cfg.wifiPass.c_str());
+    lastWifiAttemptMs = millis();
+
+    if (_cfg.localTcpServer) {
+        tcpServer.begin(_cfg.tcpPort);
+        tcpServer.setNoDelay(true);
+        _stats.tcpServerListening = true;
+    }
+}
+
+void ReticulumTransport::startSetupPortal() {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("INTERmesh-Setup");
+    _stats.setupPortalActive = true;
+    _stats.localIp = WiFi.softAPIP().toString();
+
+    setupWeb.on("/", HTTP_GET, []() {
+        setupWeb.send(200, "text/html", SETUP_HTML);
+    });
+    setupWeb.on("/save", HTTP_POST, [this]() {
+        if (setupWeb.hasArg("name") && setupWeb.arg("name").length() > 0)
+            _cfg.nodeName = setupWeb.arg("name");
+        if (setupWeb.hasArg("ssid")) _cfg.wifiSsid = setupWeb.arg("ssid");
+        if (setupWeb.hasArg("pass")) _cfg.wifiPass = setupWeb.arg("pass");
+        if (setupWeb.hasArg("host") && setupWeb.arg("host").length() > 0)
+            _cfg.tcpHost = setupWeb.arg("host");
+        if (setupWeb.hasArg("port")) _cfg.tcpPort = (uint16_t)setupWeb.arg("port").toInt();
+        configSave(_cfg);
+        setupWeb.send(200, "text/html",
+                      "<h3>Saved!</h3><p>INTERmesh is connecting to your Wi-Fi &amp; TCP server now.</p>");
+        delay(400);
+        reconfigure(_cfg);
+    });
+    setupWeb.begin();
+    _uiDirty = true;
+}
+
+void ReticulumTransport::stopSetupPortal() {
+    if (_stats.setupPortalActive) {
+        setupWeb.stop();
+        WiFi.softAPdisconnect(true);
+        _stats.setupPortalActive = false;
+    }
+}
+
+void ReticulumTransport::initBLE() {
+    if (_stats.bleAdvertising) return;
+    NimBLEDevice::init(_cfg.nodeName.c_str());
+    NimBLEDevice::setMTU(517);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+
+    bleServer = NimBLEDevice::createServer();
+    bleServer->setCallbacks(&gBleServerCb);
+
+    NimBLEService* svc = bleServer->createService(RATSPEAK_BLE_PEER_SERVICE_UUID);
+    NimBLECharacteristic* rxChr = svc->createCharacteristic(
+        RATSPEAK_BLE_PEER_RX_CHAR_UUID,
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+    rxChr->setCallbacks(&gBleRxCb);
+
+    bleTxChar = svc->createCharacteristic(
+        RATSPEAK_BLE_PEER_TX_CHAR_UUID,
+        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+
+    svc->start();
+
+    NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->addServiceUUID(RATSPEAK_BLE_PEER_SERVICE_UUID);
+    adv->setScanResponse(true);
+    adv->start();
+
+    _stats.bleAdvertising = true;
+    _uiDirty = true;
+}
+
+void ReticulumTransport::stopBLE() {
+    if (!_stats.bleAdvertising) return;
+    NimBLEDevice::deinit(true);
+    bleServer = nullptr;
+    bleTxChar = nullptr;
+    _stats.bleAdvertising = false;
+    _stats.bleConnectedPeers = 0;
+    _uiDirty = true;
+}
+
+void ReticulumTransport::setBleEnabled(bool enabled) {
+    _cfg.blePeerEnabled = enabled;
+    if (enabled) initBLE();
+    else stopBLE();
+}
+
+void ReticulumTransport::sendHdlcFrameOverTcp(const uint8_t* payload, size_t len) {
+    uint8_t out[MAX_RNS_MTU * 2 + 2];
+    size_t pos = 0;
+    out[pos++] = HDLC_FLAG;
+    for (size_t i = 0; i < len && pos < sizeof(out) - 3; i++) {
+        uint8_t b = payload[i];
+        if (b == HDLC_FLAG || b == HDLC_ESC) {
+            out[pos++] = HDLC_ESC;
+            out[pos++] = b ^ HDLC_ESC_MASK;
+        } else {
+            out[pos++] = b;
+        }
+    }
+    out[pos++] = HDLC_FLAG;
+
+    if (tcpClient.connected()) {
+        tcpClient.write(out, pos);
+        _stats.txPackets++;
+    }
+    if (tcpServerPeer && tcpServerPeer.connected()) {
+        tcpServerPeer.write(out, pos);
+        _stats.txPackets++;
+    }
+}
+
+void ReticulumTransport::sendFrameOverBle(const uint8_t* payload, size_t len) {
+    if (!_stats.bleAdvertising || !bleTxChar || !bleServer) return;
+    if (bleServer->getConnectedCount() == 0) return;
+    size_t chunk = len > 240 ? 240 : len;
+    bleTxChar->setValue(payload, chunk);
+    bleTxChar->notify();
+    _stats.txPackets++;
+}
+
+void ReticulumTransport::pollTcpClient() {
+    if (!_stats.wifiConnected || _cfg.tcpHost.isEmpty()) return;
+
+    if (!tcpClient.connected()) {
+        _stats.tcpClientUp = false;
+        if (millis() - lastTcpReconnectMs > 5000) {
+            lastTcpReconnectMs = millis();
+            if (tcpClient.connect(_cfg.tcpHost.c_str(), _cfg.tcpPort, 1500)) {
+                tcpClient.setNoDelay(true);
+                _stats.tcpClientUp = true;
+                _uiDirty = true;
+            }
+        }
+        return;
+    }
+
+    _stats.tcpClientUp = true;
+    while (tcpClient.available()) {
+        uint8_t b = (uint8_t)tcpClient.read();
+        if (b == HDLC_FLAG) {
+            if (hdlcLenClient > 2) {
+                handleIncomingRawPacket(hdlcBufClient, hdlcLenClient, "TCP");
+            }
+            hdlcLenClient = 0;
+            hdlcEscClient = false;
+        } else if (b == HDLC_ESC) {
+            hdlcEscClient = true;
+        } else {
+            if (hdlcEscClient) {
+                b ^= HDLC_ESC_MASK;
+                hdlcEscClient = false;
+            }
+            if (hdlcLenClient < MAX_RNS_MTU) {
+                hdlcBufClient[hdlcLenClient++] = b;
+            }
+        }
+    }
+}
+
+void ReticulumTransport::pollTcpServer() {
+    if (!_stats.tcpServerListening || !_stats.wifiConnected) return;
+
+    if (tcpServer.hasClient()) {
+        if (tcpServerPeer && tcpServerPeer.connected()) tcpServerPeer.stop();
+        tcpServerPeer = tcpServer.available();
+        tcpServerPeer.setNoDelay(true);
+        _uiDirty = true;
+    }
+
+    _stats.tcpServerClients = (tcpServerPeer && tcpServerPeer.connected()) ? 1 : 0;
+    while (tcpServerPeer && tcpServerPeer.connected() && tcpServerPeer.available()) {
+        uint8_t b = (uint8_t)tcpServerPeer.read();
+        if (b == HDLC_FLAG) {
+            if (hdlcLenServer > 2) {
+                handleIncomingRawPacket(hdlcBufServer, hdlcLenServer, "TCP-LAN");
+            }
+            hdlcLenServer = 0;
+            hdlcEscServer = false;
+        } else if (b == HDLC_ESC) {
+            hdlcEscServer = true;
+        } else {
+            if (hdlcEscServer) {
+                b ^= HDLC_ESC_MASK;
+                hdlcEscServer = false;
+            }
+            if (hdlcLenServer < MAX_RNS_MTU) {
+                hdlcBufServer[hdlcLenServer++] = b;
+            }
+        }
+    }
+}
+
+void ReticulumTransport::handleIncomingRawPacket(const uint8_t* data, size_t len, const char* via) {
+    _stats.rxPackets++;
+#ifdef USE_RATSPEAK_LITE_FFI
+    rs_lite_on_rx_frame(data, len);
+#endif
+    parseReticulumPacket(data, len, via);
+}
+
+void ReticulumTransport::parseReticulumPacket(const uint8_t* pkt, size_t len, const char* via) {
+    if (len < 19) return;
+    uint8_t flags      = pkt[0];
+    uint8_t headerType = (flags >> 6) & 0x01;
+    uint8_t packetType = flags & 0x03;
+    uint8_t hops       = pkt[1];
+    size_t  hashOffset = (headerType == 0) ? 2 : 18;
+    if (len < hashOffset + 16) return;
+
+    char hex[33];
+    for (int i = 0; i < 16; i++) {
+        snprintf(hex + i * 2, 3, "%02x", pkt[hashOffset + i]);
+    }
+    String destHex(hex);
+
+    if (packetType == 0x01) { // ANNOUNCE
+        String label = destHex.substring(0, 8) + "...";
+        upsertPeer(destHex, label, hops, via);
+    }
+}
+
+void ReticulumTransport::upsertPeer(const String& hashHex, const String& name, uint8_t hops, const char* via) {
+    for (auto& p : _peers) {
+        if (p.destHash == hashHex) {
+            p.hops = hops;
+            p.via = via;
+            p.lastSeenMs = millis();
+            _uiDirty = true;
+            return;
+        }
+    }
+    if (_peers.size() >= 32) _peers.erase(_peers.begin());
+    ReticulumPeer p;
+    p.destHash    = hashHex;
+    p.displayName = name;
+    p.hops        = hops;
+    p.via         = via;
+    p.lastSeenMs  = millis();
+    _peers.push_back(p);
+    _uiDirty = true;
+}
+
+bool ReticulumTransport::sendAnnounce() {
+#ifdef USE_RATSPEAK_LITE_FFI
+    return rs_lite_send_announce();
+#else
+    uint8_t pkt[20] = {0};
+    pkt[0] = 0x01;
+    pkt[1] = 0x00;
+    for (int i = 0; i < 16; i++) {
+        pkt[2 + i] = (uint8_t)strtol(_stats.localAddressHex.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+    }
+    sendHdlcFrameOverTcp(pkt, sizeof(pkt));
+    sendFrameOverBle(pkt, sizeof(pkt));
+    _uiDirty = true;
+    return true;
+#endif
+}
+
+bool ReticulumTransport::sendMessage(const String& peerHash, const String& text) {
+    if (text.isEmpty()) return false;
+
+    ChatMessage m;
+    m.peerHash    = peerHash;
+    m.senderLabel = _cfg.nodeName;
+    m.body        = text;
+    m.outgoing    = true;
+    m.delivered   = false;
+    m.timestampMs = millis();
+
+#ifdef USE_RATSPEAK_LITE_FFI
+    bool ok = rs_lite_send_lxmf(peerHash.c_str(), text.c_str());
+    m.delivered = ok;
+#else
+    std::vector<uint8_t> pkt(19 + text.length());
+    pkt[0] = 0x00;
+    pkt[1] = 0x00;
+    for (int i = 0; i < 16 && (i * 2 + 2) <= (int)peerHash.length(); i++) {
+        pkt[2 + i] = (uint8_t)strtol(peerHash.substring(i * 2, i * 2 + 2).c_str(), nullptr, 16);
+    }
+    pkt[18] = 0x00;
+    memcpy(pkt.data() + 19, text.c_str(), text.length());
+    sendHdlcFrameOverTcp(pkt.data(), pkt.size());
+    sendFrameOverBle(pkt.data(), pkt.size());
+    m.delivered = (_stats.tcpClientUp || _stats.tcpServerClients > 0 || _stats.bleConnectedPeers > 0);
+#endif
+
+    _messages.push_back(m);
+    if (_messages.size() > 60) _messages.erase(_messages.begin());
+    fsAppendChatLog(m.senderLabel, m.peerHash, m.body, true);
+    _uiDirty = true;
+    return m.delivered;
+}
+
+void ReticulumTransport::loop() {
+    if (_stats.setupPortalActive) {
+        setupWeb.handleClient();
+    } else {
+        bool up = (WiFi.status() == WL_CONNECTED);
+        if (up != _stats.wifiConnected) {
+            _stats.wifiConnected = up;
+            _stats.localIp = up ? WiFi.localIP().toString() : "0.0.0.0";
+            _uiDirty = true;
+        }
+        if (up) {
+            _stats.wifiRssi = WiFi.RSSI();
+            pollTcpClient();
+            pollTcpServer();
+        } else if (!_cfg.wifiSsid.isEmpty() && millis() - lastWifiAttemptMs > 12000) {
+            lastWifiAttemptMs = millis();
+            WiFi.reconnect();
+        }
+    }
+
+    if (bleServer) {
+        int c = (int)bleServer->getConnectedCount();
+        if (c != _stats.bleConnectedPeers) {
+            _stats.bleConnectedPeers = c;
+            _uiDirty = true;
+        }
+    }
+
+#ifdef USE_RATSPEAK_LITE_FFI
+    rs_lite_tick(millis());
+#endif
+}
+
+bool ReticulumTransport::consumeUiDirty() {
+    bool d = _uiDirty;
+    _uiDirty = false;
+    return d;
+}
+
+bool ReticulumTransport::consumeNewIncomingAlert() {
+    bool a = _incomingAlert;
+    _incomingAlert = false;
+    return a;
+}
