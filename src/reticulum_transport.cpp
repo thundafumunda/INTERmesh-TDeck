@@ -8,6 +8,24 @@
 
 ReticulumTransport transport;
 
+// Public Reticulum / Ratspeak channels (TCP hubs) - tap-to-join in Setup
+const PublicChannel PUBLIC_CHANNELS[] = {
+    {"Ratspeak Emerald",   "2.ratspeak.org", 4242},
+    {"Ratspeak Ruby",      "1.ratspeak.org", 4141},
+    {"Ratspeak Diamond",   "3.ratspeak.org", 4343},
+    {"Between The Borders","reticulum.betweentheborders.com", 4242},
+    {"RMAP World",         "rmap.world", 4242},
+    {"Simply Equipped",    "rns.simplyequipped.com", 4242},
+    {"Beleth",             "rns.beleth.net", 4242},
+    {"MichMesh (US)",      "rns.michmesh.net", 7822},
+    {"AceHoss (US)",       "rns.acehoss.net", 4242},
+    {"FireZen (US)",       "firezen.com", 4242},
+    {"WashMesh (US)",      "reticulum.washmesh.net", 7242},
+    {"DFW Central (US)",   "dfw.us.g00n.cloud", 6969},
+};
+const size_t PUBLIC_CHANNEL_COUNT = sizeof(PUBLIC_CHANNELS) / sizeof(PUBLIC_CHANNELS[0]);
+static int tcpFailCount = 0;
+
 // Reticulum HDLC Framing Constants
 static constexpr uint8_t HDLC_FLAG     = 0x7E;
 static constexpr uint8_t HDLC_ESC      = 0x7D;
@@ -349,7 +367,21 @@ void ReticulumTransport::pollTcpClient() {
             if (tcpClient.connect(_cfg.tcpHost.c_str(), _cfg.tcpPort, 1500)) {
                 tcpClient.setNoDelay(true);
                 _stats.tcpClientUp = true;
+                tcpFailCount = 0;
                 _uiDirty = true;
+            } else if (++tcpFailCount >= 3) {
+                // Channel unreachable: roll to next public channel automatically
+                tcpFailCount = 0;
+                for (size_t i = 0; i < PUBLIC_CHANNEL_COUNT; i++) {
+                    if (_cfg.tcpHost == PUBLIC_CHANNELS[i].host) {
+                        size_t n = (i + 1) % PUBLIC_CHANNEL_COUNT;
+                        _cfg.tcpHost = PUBLIC_CHANNELS[n].host;
+                        _cfg.tcpPort = PUBLIC_CHANNELS[n].port;
+                        configSave(_cfg);
+                        _uiDirty = true;
+                        break;
+                    }
+                }
             }
         }
         return;

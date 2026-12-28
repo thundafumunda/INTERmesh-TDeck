@@ -656,6 +656,48 @@ void uiInit(AppConfig* cfg) {
     lv_obj_set_flex_flow(wifiList, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(wifiList, 4, 0);
 
+    lv_obj_t* cChan = makeCard(tSetup);
+    lv_obj_t* lChan = lv_label_create(cChan);
+    lv_label_set_text(lChan, "Public Channels (tap to join)");
+    lv_obj_set_style_text_color(lChan, COL_ACCENT, 0);
+    lv_obj_t* chanList = lv_obj_create(cChan);
+    lv_obj_set_width(chanList, lv_pct(100));
+    lv_obj_set_height(chanList, 120);
+    lv_obj_set_style_bg_opa(chanList, LV_OPA_TRANSP, 0);
+    lv_obj_set_style_border_width(chanList, 0, 0);
+    lv_obj_set_style_pad_all(chanList, 0, 0);
+    lv_obj_set_flex_flow(chanList, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(chanList, 4, 0);
+    for (size_t i = 0; i < PUBLIC_CHANNEL_COUNT; i++) {
+        lv_obj_t* btn = lv_btn_create(chanList);
+        lv_obj_set_width(btn, lv_pct(100));
+        lv_obj_set_height(btn, 26);
+        bool active = (gCfg->tcpHost == PUBLIC_CHANNELS[i].host && gCfg->tcpPort == PUBLIC_CHANNELS[i].port);
+        lv_obj_set_style_bg_color(btn, active ? COL_BUB_OUT : COL_BG, 0);
+        lv_obj_set_style_border_color(btn, active ? COL_ACCENT : COL_BORDER, 0);
+        lv_obj_set_style_border_width(btn, 1, 0);
+        lv_obj_set_style_radius(btn, 6, 0);
+        lv_obj_set_style_pad_all(btn, 4, 0);
+        lv_obj_add_event_cb(btn, [](lv_event_t* e) {
+            size_t idx = (size_t)(uintptr_t)lv_event_get_user_data(e);
+            if (idx >= PUBLIC_CHANNEL_COUNT) return;
+            gCfg->tcpHost = PUBLIC_CHANNELS[idx].host;
+            gCfg->tcpPort = PUBLIC_CHANNELS[idx].port;
+            lv_textarea_set_text(taHost, gCfg->tcpHost.c_str());
+            char ps[8]; snprintf(ps, sizeof(ps), "%u", gCfg->tcpPort);
+            lv_textarea_set_text(taPort, ps);
+            configSave(*gCfg);
+            transport.reconfigure(*gCfg);
+            uiToast("Joined public channel");
+        }, LV_EVENT_CLICKED, (void*)(uintptr_t)i);
+        lv_group_add_obj(navGroup, btn);
+        lv_obj_t* lbl = lv_label_create(btn);
+        lv_label_set_text_fmt(lbl, "%s  %s:%u", PUBLIC_CHANNELS[i].name, PUBLIC_CHANNELS[i].host, PUBLIC_CHANNELS[i].port);
+        lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
+        lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
+        lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 2, 0);
+    }
+
     lv_obj_t* cForm = makeCard(tSetup);
     taName = addInputRow(cForm, "Display Name", gCfg->nodeName.c_str());
     taSsid = addInputRow(cForm, "Wi-Fi SSID", gCfg->wifiSsid.c_str());
