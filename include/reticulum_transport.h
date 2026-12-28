@@ -16,6 +16,12 @@ struct ReticulumPeer {
     uint32_t lastSeenMs = 0;
 };
 
+struct WifiNetwork {
+    String ssid;
+    int32_t rssi = 0;
+    bool secured = true;
+};
+
 struct ChatMessage {
     String peerHash;
     String senderLabel;
@@ -47,6 +53,11 @@ public:
     void loop();
 
     void setBleEnabled(bool enabled);
+    void startWifiScan();
+    bool wifiScanReady();
+    const std::vector<WifiNetwork>& wifiNetworks() const { return _wifiNetworks; }
+    bool wifiScanning() const { return _wifiScanning; }
+    void connectWifi(const String& ssid, const String& pass);
     void startSetupPortal();
     void stopSetupPortal();
 
@@ -69,6 +80,8 @@ private:
     std::vector<ChatMessage> _messages;
     bool _uiDirty = true;
     bool _incomingAlert = false;
+    std::vector<WifiNetwork> _wifiNetworks;
+    bool _wifiScanning = false;
 
     void initLocalIdentity();
     void initWiFi();
