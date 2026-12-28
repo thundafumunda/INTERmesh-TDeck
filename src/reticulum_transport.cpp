@@ -5,6 +5,8 @@
 #include <WebServer.h>
 #include <NimBLEDevice.h>
 #include <esp_mac.h>
+#include <HTTPClient.h>
+#include <time.h>
 
 ReticulumTransport transport;
 
@@ -66,13 +68,32 @@ class BleServerCb : public NimBLEServerCallbacks {
     }
 };
 
+static uint8_t bleFragBuf[1000];
+static size_t bleFragLen = 0;
+static uint16_t bleFragTotal = 0, bleFragNext = 0;
 class BleRxCb : public NimBLECharacteristicCallbacks {
     void onWrite(NimBLECharacteristic* chr) override {
         std::string val = chr->getValue();
-        if (!val.empty()) {
-            transport.handleIncomingRawPacket(
-                reinterpret_cast<const uint8_t*>(val.data()), val.size(), "BLE");
+        const uint8_t* d = reinterpret_cast<const uint8_t*>(val.data());
+        size_t n = val.size();
+        if (n == 0 || (n == 1 && d[0] == 0x00)) return; // keepalive
+        bool hdr = n >= 5 && d[0] >= 1 && d[0] <= 3;
+        uint16_t seq = hdr ? (d[1] << 8 | d[2]) : 0;
+        uint16_t tot = hdr ? (d[3] << 8 | d[4]) : 0;
+        bool valid = hdr && tot >= 2 && tot <= 64 &&
+            ((d[0]==1 && seq==0) || (d[0]==2 && tot>=3 && seq>=1 && seq<=tot-2) || (d[0]==3 && seq==tot-1));
+        if (!valid) { bleFragLen=0; bleFragTotal=0;
+            transport.handleIncomingRawPacket(d, n, "BLE"); return; }
+        if (d[0] == 1) { bleFragLen=0; bleFragTotal=tot; bleFragNext=1;
+            memcpy(bleFragBuf, d+5, n-5); bleFragLen=n-5; return; }
+        if (tot != bleFragTotal || seq != bleFragNext) { bleFragLen=0; bleFragTotal=0;
+            transport.handleIncomingRawPacket(d, n, "BLE"); return; }
+        if (bleFragLen + n - 5 <= sizeof(bleFragBuf)) {
+            memcpy(bleFragBuf+bleFragLen, d+5, n-5); bleFragLen += n-5;
         }
+        bleFragNext++;
+        if (d[0] == 3) { transport.handleIncomingRawPacket(bleFragBuf, bleFragLen, "BLE");
+            bleFragLen=0; bleFragTotal=0; }
     }
 };
 
@@ -272,13 +293,10 @@ void ReticulumTransport::stopSetupPortal() {
 void ReticulumTransport::initBLE() {
     if (_stats.bleAdvertising) return;
     NimBLEDevice::init(_cfg.nodeName.c_str());
-    NimBLEDevice::setMTU(247);
+    NimBLEDevice::setMTU(517);
     NimBLEDevice::setPower(ESP_PWR_LVL_P3);
-    // Android needs bonding/pairing support or it drops the link after a few seconds
-    NimBLEDevice::setSecurityAuth(true, true, true);
-    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
-    NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
-    NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+    // Ratspeak Bluetooth Peer spec: NO BLE pairing/bonding (Reticulum encrypts).
+    NimBLEDevice::setSecurityAuth(false, false, false);
 
     bleServer = NimBLEDevice::createServer();
     bleServer->setCallbacks(&gBleServerCb);
@@ -286,17 +304,17 @@ void ReticulumTransport::initBLE() {
     NimBLEService* svc = bleServer->createService(RATSPEAK_BLE_PEER_SERVICE_UUID);
     NimBLECharacteristic* rxChr = svc->createCharacteristic(
         RATSPEAK_BLE_PEER_RX_CHAR_UUID,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
     rxChr->setCallbacks(&gBleRxCb);
 
     bleTxChar = svc->createCharacteristic(
         RATSPEAK_BLE_PEER_TX_CHAR_UUID,
-        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
+        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
 
     svc->start();
 
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
-    adv->setName(_cfg.nodeName.c_str());
+    // Spec: advertise service UUID only, no device name
     adv->addServiceUUID(RATSPEAK_BLE_PEER_SERVICE_UUID);
     adv->setScanResponse(true);
     adv->setMinPreferred(0x06);
@@ -351,9 +369,23 @@ void ReticulumTransport::sendHdlcFrameOverTcp(const uint8_t* payload, size_t len
 void ReticulumTransport::sendFrameOverBle(const uint8_t* payload, size_t len) {
     if (!_stats.bleAdvertising || !bleTxChar || !bleServer) return;
     if (bleServer->getConnectedCount() == 0) return;
-    size_t chunk = len > 240 ? 240 : len;
-    bleTxChar->setValue(payload, chunk);
-    bleTxChar->notify();
+    const size_t cap = 182;
+    if (len <= cap && len > 0 && (payload[0] < 1 || payload[0] > 3)) {
+        bleTxChar->setValue(payload, len); bleTxChar->notify(); _stats.txPackets++; return;
+    }
+    size_t piece = cap - 5;
+    uint16_t total = (uint16_t)((len + piece - 1) / piece);
+    if (total < 2) total = 2;
+    size_t off = 0;
+    for (uint16_t i = 0; i < total; i++) {
+        uint8_t frame[182];
+        frame[0] = (i == 0) ? 1 : (i == total - 1 ? 3 : 2);
+        frame[1] = i >> 8; frame[2] = i & 0xFF;
+        frame[3] = total >> 8; frame[4] = total & 0xFF;
+        size_t n = 0;
+        if (off < len) { n = len - off > piece ? piece : len - off; memcpy(frame+5, payload+off, n); off += n; }
+        bleTxChar->setValue(frame, 5 + n); bleTxChar->notify(); delay(8);
+    }
     _stats.txPackets++;
 }
 
@@ -555,6 +587,7 @@ void ReticulumTransport::loop() {
         bool up = (WiFi.status() == WL_CONNECTED);
         if (up != _stats.wifiConnected) {
             _stats.wifiConnected = up;
+            if (up) { configTime(-6*3600, 3600, "pool.ntp.org", "time.nist.gov"); fetchWeather(); }
             _stats.localIp = up ? WiFi.localIP().toString() : "0.0.0.0";
             _uiDirty = true;
         }
@@ -584,6 +617,24 @@ void ReticulumTransport::loop() {
 #ifdef USE_RATSPEAK_LITE_FFI
     rs_lite_tick(millis());
 #endif
+}
+
+void ReticulumTransport::fetchWeather() {
+    HTTPClient http;
+    // Open-Meteo, no API key. Norfolk, NE default; GPS coords used when available via UI later.
+    if (!http.begin("http://api.open-meteo.com/v1/forecast?latitude=42.03&longitude=-97.42&current=temperature_2m,weather_code,wind_speed_10m&temperature_unit=fahrenheit&wind_speed_unit=mph")) return;
+    if (http.GET() == 200) {
+        String body = http.getString();
+        auto grab = [&](const char* key) -> String {
+            int i = body.indexOf(key); if (i < 0) return "?";
+            i = body.indexOf(':', i) + 1; int j = i;
+            while (j < (int)body.length() && (isdigit(body[j]) || body[j]=='.' || body[j]=='-')) j++;
+            return body.substring(i, j);
+        };
+        _stats.weather = grab("\"temperature_2m\"") + "F wind " + grab("\"wind_speed_10m\"") + "mph code " + grab("\"weather_code\"");
+    }
+    http.end();
+    _uiDirty = true;
 }
 
 bool ReticulumTransport::consumeUiDirty() {

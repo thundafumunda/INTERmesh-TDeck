@@ -13,17 +13,17 @@ static String activePeerHash  = "broadcast";
 static String activePeerLabel = "All / TCP Hub";
 
 // INTERmesh Brand Palette
-static const lv_color_t COL_BG       = lv_color_hex(0x1A162C);
-static const lv_color_t COL_SURFACE  = lv_color_hex(0x241F3D);
-static const lv_color_t COL_BORDER   = lv_color_hex(0x38315A);
-static const lv_color_t COL_ACCENT   = lv_color_hex(0x4FF6FB);
+static const lv_color_t COL_BG       = lv_color_hex(0x06222B);
+static const lv_color_t COL_SURFACE  = lv_color_hex(0x0B3440);
+static const lv_color_t COL_BORDER   = lv_color_hex(0x14505F);
+static const lv_color_t COL_ACCENT   = lv_color_hex(0x2EE6C8);
 static const lv_color_t COL_OK       = lv_color_hex(0x22C55E);
 static const lv_color_t COL_WARN     = lv_color_hex(0xF59E0B);
 static const lv_color_t COL_DANGER   = lv_color_hex(0xEF4444);
 static const lv_color_t COL_MUTED    = lv_color_hex(0x9AA0C4);
 static const lv_color_t COL_TEXT     = lv_color_hex(0xF2F5FF);
-static const lv_color_t COL_BUB_OUT  = lv_color_hex(0x134E5E);
-static const lv_color_t COL_BUB_IN   = lv_color_hex(0x2B2549);
+static const lv_color_t COL_BUB_OUT  = lv_color_hex(0x0F766E);
+static const lv_color_t COL_BUB_IN   = lv_color_hex(0x0E3A47);
 
 // Embedded 18x18 INTERmesh top-bar emblem image descriptor
 static const lv_img_dsc_t IMG_INTERMESH_MINI = {
@@ -483,6 +483,7 @@ void uiInit(AppConfig* cfg) {
     lv_obj_t* tChats = lv_tabview_add_tab(tabview, "Chats");
     lv_obj_t* tPeers = lv_tabview_add_tab(tabview, "Peers");
     lv_obj_t* tRadio = lv_tabview_add_tab(tabview, "Radio");
+    lv_obj_t* tChan = lv_tabview_add_tab(tabview, "Channels");
     lv_obj_t* tSetup = lv_tabview_add_tab(tabview, "Setup");
 
     // ================= TAB 1: CHATS =================
@@ -656,13 +657,16 @@ void uiInit(AppConfig* cfg) {
     lv_obj_set_flex_flow(wifiList, LV_FLEX_FLOW_COLUMN);
     lv_obj_set_style_pad_row(wifiList, 4, 0);
 
-    lv_obj_t* cChan = makeCard(tSetup);
+    lv_obj_set_style_pad_all(tChan, 6, 0);
+    lv_obj_set_flex_flow(tChan, LV_FLEX_FLOW_COLUMN);
+    lv_obj_set_style_pad_row(tChan, 6, 0);
+    lv_obj_t* cChan = makeCard(tChan);
     lv_obj_t* lChan = lv_label_create(cChan);
-    lv_label_set_text(lChan, "Public Channels (tap to join)");
+    lv_label_set_text(lChan, "Public Channels - tap Join, messages appear in Chats");
     lv_obj_set_style_text_color(lChan, COL_ACCENT, 0);
     lv_obj_t* chanList = lv_obj_create(cChan);
     lv_obj_set_width(chanList, lv_pct(100));
-    lv_obj_set_height(chanList, 120);
+    lv_obj_set_height(chanList, 150);
     lv_obj_set_style_bg_opa(chanList, LV_OPA_TRANSP, 0);
     lv_obj_set_style_border_width(chanList, 0, 0);
     lv_obj_set_style_pad_all(chanList, 0, 0);
@@ -692,7 +696,7 @@ void uiInit(AppConfig* cfg) {
         }, LV_EVENT_CLICKED, (void*)(uintptr_t)i);
         lv_group_add_obj(navGroup, btn);
         lv_obj_t* lbl = lv_label_create(btn);
-        lv_label_set_text_fmt(lbl, "%s  %s:%u", PUBLIC_CHANNELS[i].name, PUBLIC_CHANNELS[i].host, PUBLIC_CHANNELS[i].port);
+        lv_label_set_text_fmt(lbl, "Join: %s  %s:%u", PUBLIC_CHANNELS[i].name, PUBLIC_CHANNELS[i].host, PUBLIC_CHANNELS[i].port);
         lv_obj_set_style_text_color(lbl, COL_TEXT, 0);
         lv_obj_set_style_text_font(lbl, &lv_font_montserrat_12, 0);
         lv_obj_align(lbl, LV_ALIGN_LEFT_MID, 2, 0);
@@ -823,9 +827,13 @@ void uiTick(const GpsStatus& gps, float batVolts, int batPct) {
         lv_label_set_text_fmt(lblBat, "%d%%", batPct);
         lv_obj_set_style_text_color(lblBat, batPct > 25 ? COL_OK : COL_WARN, 0);
 
-        lv_label_set_text_fmt(lblRadioWifi, "Wi-Fi: %s (%ld dBm)  IP: %s",
+        {
+            time_t now = time(nullptr); char tb[32] = "";
+            if (now > 1700000000) { struct tm lt; localtime_r(&now, &lt); strftime(tb, sizeof(tb), "%a %b %d %I:%M %p", &lt); }
+            lv_label_set_text_fmt(lblRadioWifi, "Wi-Fi: %s (%ld dBm) IP: %s\n%s  %s",
                               st.setupPortalActive ? "Setup AP" : (st.wifiConnected ? "Connected" : "Offline"),
-                              (long)st.wifiRssi, st.localIp.c_str());
+                              (long)st.wifiRssi, st.localIp.c_str(), tb, st.weather.c_str());
+        }
 
         lv_label_set_text_fmt(lblRadioTcp, "TCP: %s:%u [%s] | LAN:%d | RX:%lu TX:%lu",
                               gCfg->tcpHost.c_str(), gCfg->tcpPort,
