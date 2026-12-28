@@ -16,6 +16,14 @@ struct ReticulumPeer {
     uint32_t lastSeenMs = 0;
 };
 
+struct PublicChannel {
+    const char* name;
+    const char* host;
+    uint16_t port;
+};
+extern const PublicChannel PUBLIC_CHANNELS[];
+extern const size_t PUBLIC_CHANNEL_COUNT;
+
 struct WifiNetwork {
     String ssid;
     int32_t rssi = 0;
