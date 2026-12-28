@@ -34,10 +34,16 @@ static uint32_t lastTcpReconnectMs = 0;
 static uint32_t lastWifiAttemptMs  = 0;
 
 class BleServerCb : public NimBLEServerCallbacks {
-    void onConnect(NimBLEServer* srv) override {
+    void onConnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
+        // Keep advertising for other peers, request stable conn params for Android
+        NimBLEDevice::startAdvertising();
+        srv->updateConnParams(desc->conn_handle, 24, 40, 0, 400);
+    }
+    void onDisconnect(NimBLEServer* srv, ble_gap_conn_desc* desc) override {
         NimBLEDevice::startAdvertising();
     }
-    void onDisconnect(NimBLEServer* srv) override {
+    uint32_t onPassKeyRequest() override { return 123456; }
+    void onAuthenticationComplete(ble_gap_conn_desc* desc) override {
         NimBLEDevice::startAdvertising();
     }
 };
@@ -248,8 +254,13 @@ void ReticulumTransport::stopSetupPortal() {
 void ReticulumTransport::initBLE() {
     if (_stats.bleAdvertising) return;
     NimBLEDevice::init(_cfg.nodeName.c_str());
-    NimBLEDevice::setMTU(517);
-    NimBLEDevice::setPower(ESP_PWR_LVL_P9);
+    NimBLEDevice::setMTU(247);
+    NimBLEDevice::setPower(ESP_PWR_LVL_P3);
+    // Android needs bonding/pairing support or it drops the link after a few seconds
+    NimBLEDevice::setSecurityAuth(true, true, true);
+    NimBLEDevice::setSecurityIOCap(BLE_HS_IO_NO_INPUT_OUTPUT);
+    NimBLEDevice::setSecurityInitKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
+    NimBLEDevice::setSecurityRespKey(BLE_SM_PAIR_KEY_DIST_ENC | BLE_SM_PAIR_KEY_DIST_ID);
 
     bleServer = NimBLEDevice::createServer();
     bleServer->setCallbacks(&gBleServerCb);
@@ -257,18 +268,21 @@ void ReticulumTransport::initBLE() {
     NimBLEService* svc = bleServer->createService(RATSPEAK_BLE_PEER_SERVICE_UUID);
     NimBLECharacteristic* rxChr = svc->createCharacteristic(
         RATSPEAK_BLE_PEER_RX_CHAR_UUID,
-        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR);
+        NIMBLE_PROPERTY::WRITE | NIMBLE_PROPERTY::WRITE_NR | NIMBLE_PROPERTY::WRITE_ENC);
     rxChr->setCallbacks(&gBleRxCb);
 
     bleTxChar = svc->createCharacteristic(
         RATSPEAK_BLE_PEER_TX_CHAR_UUID,
-        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ);
+        NIMBLE_PROPERTY::NOTIFY | NIMBLE_PROPERTY::READ | NIMBLE_PROPERTY::READ_ENC);
 
     svc->start();
 
     NimBLEAdvertising* adv = NimBLEDevice::getAdvertising();
+    adv->setName(_cfg.nodeName.c_str());
     adv->addServiceUUID(RATSPEAK_BLE_PEER_SERVICE_UUID);
     adv->setScanResponse(true);
+    adv->setMinPreferred(0x06);
+    adv->setMaxPreferred(0x12);
     adv->start();
 
     _stats.bleAdvertising = true;
