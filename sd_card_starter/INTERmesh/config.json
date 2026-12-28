@@ -2,7 +2,7 @@
   "nodeName": "INTERmesh-User",
   "wifiSsid": "",
   "wifiPass": "",
-  "tcpHost": "rns.ratspeak.org",
+  "tcpHost": "2.ratspeak.org",
   "tcpPort": 4242,
   "localTcpServer": true,
   "blePeerEnabled": true,
